@@ -3,6 +3,7 @@
 namespace App\Service;
 
 use App\Enums\AppointmentStatus;
+use App\Jobs\AnnounceBloodDrive;
 use App\Models\DonationAppointment;
 use App\Models\Facility;
 use App\Models\MobileEvent;
@@ -51,7 +52,6 @@ class MobileEventService
 
     public function __construct(
         private readonly MobileEventRepository $mobileEventRepository,
-        private readonly BloodDriveAnnouncer $bloodDriveAnnouncer,
         private readonly EligibilityRepository $eligibilityRepository,
         private readonly AuditLogger $auditLogger,
         private readonly DrivePreRegistrationService $preRegistrations
@@ -116,9 +116,10 @@ class MobileEventService
         ]);
 
         // The centre's donors hear about it, each on the channels they chose.
-        // A draft is announced when it is published.
+        // A draft is announced when it is published. Queued: telling every
+        // donor in the request outlasted the portal's wait (BloodDriveAnnouncer).
         if ($publish) {
-            $this->bloodDriveAnnouncer->announce($event);
+            AnnounceBloodDrive::dispatch($event->id);
         }
 
         return $this->format($event);
@@ -235,7 +236,7 @@ class MobileEventService
 
         if ($published) {
             $this->auditLogger->record($staff, 'drive.published', $drive, ['facility_id' => $facility->id]);
-            $this->bloodDriveAnnouncer->announce($drive);
+            AnnounceBloodDrive::dispatch($drive->id);
         }
 
         return $this->format($drive);

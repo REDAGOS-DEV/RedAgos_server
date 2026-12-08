@@ -20,50 +20,66 @@ use Throwable;
  * stands in for "nearby": the centres a donor uses are the ones they can reach.
  *
  * Each donor's own switches decide the channels (BloodDriveScheduled::via), so
- * a donor who turned both off is skipped there. Called after the drive is
- * saved; a mailer error is logged, never a reason to fail the scheduling.
+ * a donor who turned both off is skipped there. A mailer error is logged,
+ * never a reason to fail the scheduling.
+ *
+ * Runs on the queue (AnnounceBloodDrive), one batch of donors per job, never
+ * inside the request that saves the drive: each donor costs several queries
+ * (about 7,400 for a centre of 1,230 donors), which outlasted the portal's
+ * 30-second wait. The drive was saved but the staff member saw an error, and
+ * trying again was refused as a duplicate.
  */
 class BloodDriveAnnouncer
 {
-    private const CHUNK = 200;
+    public const BATCH = 200;
 
     public function __construct(
-        private readonly DonorDirectoryRepository $donorDirectoryRepository
+        private readonly DonorDirectoryRepository $donorDirectoryRepository,
+        private readonly int $batchSize = self::BATCH
     ) {}
 
     /**
-     * @return int how many donors were sent the notice
+     * Tell the next batch of the centre's donors, in id order, after the
+     * donor id given.
+     *
+     * @return int|null the last donor id in this batch, or null when there are
+     *                  no more donors to tell
      */
-    public function announce(MobileEvent $drive): int
+    public function announceBatch(MobileEvent $drive, int $afterDonorId = 0): ?int
     {
         if ($drive->event_date->isBefore(Carbon::today())) {
-            return 0;
+            return null;
         }
 
         $drive->loadMissing('facility');
-        $sent = 0;
 
-        $this->donorDirectoryRepository
+        $donors = $this->donorDirectoryRepository
             ->facilityDonorQuery($drive->facility_id)
             ->reorder()
-            ->chunkById(self::CHUNK, function ($donors) use ($drive, &$sent): void {
-                $recipients = $donors->filter(fn (User $donor): bool => ! in_array(
-                    $donor->account_status,
-                    [AccountStatus::Suspended, AccountStatus::Deactivated],
-                    true
-                ));
+            ->where('users.id', '>', $afterDonorId)
+            ->orderBy('users.id')
+            ->limit($this->batchSize)
+            ->get();
 
-                try {
-                    Notification::send($recipients, new BloodDriveScheduled($drive));
-                    $sent += $recipients->count();
-                } catch (Throwable $exception) {
-                    Log::warning('Could not send a blood drive notice.', [
-                        'mobile_event_id' => $drive->id,
-                        'exception' => $exception->getMessage(),
-                    ]);
-                }
-            }, 'users.id', 'id');
+        if ($donors->isEmpty()) {
+            return null;
+        }
 
-        return $sent;
+        $recipients = $donors->filter(fn (User $donor): bool => ! in_array(
+            $donor->account_status,
+            [AccountStatus::Suspended, AccountStatus::Deactivated],
+            true
+        ));
+
+        try {
+            Notification::send($recipients, new BloodDriveScheduled($drive));
+        } catch (Throwable $exception) {
+            Log::warning('Could not send a blood drive notice.', [
+                'mobile_event_id' => $drive->id,
+                'exception' => $exception->getMessage(),
+            ]);
+        }
+
+        return $donors->count() < $this->batchSize ? null : (int) $donors->last()->id;
     }
 }

@@ -4,6 +4,7 @@ namespace Tests\Feature\BloodCenter;
 
 use App\Enums\AppointmentStatus;
 use App\Enums\StaffRole;
+use App\Jobs\AnnounceBloodDrive;
 use App\Models\AuditLog;
 use App\Models\DonationAppointment;
 use App\Models\DonorQrToken;
@@ -16,12 +17,13 @@ use App\Notifications\BloodDriveScheduled;
 use App\Notifications\DriveCancelled;
 use App\Notifications\DriveRescheduled;
 use App\Notifications\DriveRescheduledForRegistrant;
+use App\Repository\DonorDirectoryRepository;
 use App\Service\BloodDriveAnnouncer;
 use App\Support\OperationalDay;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Testing\TestResponse;
-use Mockery\MockInterface;
 use Tests\TestCase;
 
 /**
@@ -153,7 +155,7 @@ class DriveLifecycleTest extends TestCase
 
     public function test_a_draft_is_hidden_from_donors_and_announced_to_nobody(): void
     {
-        $this->mock(BloodDriveAnnouncer::class, fn (MockInterface $mock) => $mock->shouldReceive('announce')->never());
+        Bus::fake([AnnounceBloodDrive::class]);
 
         $id = $this->actingAs($this->staff)
             ->postJson('/api/blood-center/drives', $this->payload(['publish' => false]))
@@ -165,11 +167,12 @@ class DriveLifecycleTest extends TestCase
 
         $this->assertNotContains($id, $this->catalogueIds());
         $this->donorBooks(MobileEvent::query()->findOrFail($id))->assertUnprocessable()->assertJsonValidationErrors('drive_id');
+        Bus::assertNotDispatched(AnnounceBloodDrive::class);
     }
 
     public function test_a_drive_is_published_on_creation_unless_saved_as_a_draft(): void
     {
-        $this->mock(BloodDriveAnnouncer::class, fn (MockInterface $mock) => $mock->shouldReceive('announce')->once());
+        Bus::fake([AnnounceBloodDrive::class]);
 
         $id = $this->actingAs($this->staff)
             ->postJson('/api/blood-center/drives', $this->payload())
@@ -179,11 +182,18 @@ class DriveLifecycleTest extends TestCase
             ->json('id');
 
         $this->assertContains($id, $this->catalogueIds());
+        // Queued, never sent in the request: telling every donor there
+        // outlasted the portal's wait (BloodDriveAnnouncer).
+        Bus::assertDispatchedTimes(AnnounceBloodDrive::class, 1);
+        Bus::assertDispatched(
+            AnnounceBloodDrive::class,
+            fn (AnnounceBloodDrive $job): bool => $job->driveId === $id && $job->afterDonorId === 0
+        );
     }
 
     public function test_publishing_a_draft_shows_it_to_donors_and_announces_it_once(): void
     {
-        $this->mock(BloodDriveAnnouncer::class, fn (MockInterface $mock) => $mock->shouldReceive('announce')->once());
+        Bus::fake([AnnounceBloodDrive::class]);
 
         $drive = $this->drive(['published_at' => null]);
 
@@ -200,6 +210,7 @@ class DriveLifecycleTest extends TestCase
         $this->donorBooks($drive)->assertCreated();
         $this->assertDatabaseHas('audit_logs', ['action' => 'drive.published', 'auditable_id' => $drive->id]);
         $this->assertSame(1, AuditLog::query()->where('action', 'drive.published')->count());
+        Bus::assertDispatchedTimes(AnnounceBloodDrive::class, 1);
     }
 
     public function test_publishing_reaches_the_centres_donors(): void
@@ -212,6 +223,41 @@ class DriveLifecycleTest extends TestCase
         $this->actingAs($this->staff)->postJson("/api/blood-center/drives/{$drive->id}/publish")->assertOk();
 
         Notification::assertSentTo($donor, BloodDriveScheduled::class);
+    }
+
+    public function test_the_announcement_reaches_every_donor_one_batch_at_a_time(): void
+    {
+        // Batches of 2 and three donors: one full batch, then a last one.
+        $this->app->bind(BloodDriveAnnouncer::class, fn ($app) => new BloodDriveAnnouncer(
+            $app->make(DonorDirectoryRepository::class),
+            batchSize: 2
+        ));
+
+        $donors = User::factory()->donor()->count(3)->create();
+        foreach ($donors as $donor) {
+            FacilityDonor::create(['facility_id' => $this->facility->id, 'donor_id' => $donor->id, 'registered_here' => true]);
+        }
+
+        $drive = $this->drive(['published_at' => null]);
+
+        // The test queue runs each job at once, the next batch included.
+        $this->actingAs($this->staff)->postJson("/api/blood-center/drives/{$drive->id}/publish")->assertOk();
+
+        Notification::assertSentTimes(BloodDriveScheduled::class, 3);
+        Notification::assertSentTo($donors->first(), BloodDriveScheduled::class);
+        Notification::assertSentTo($donors->last(), BloodDriveScheduled::class);
+    }
+
+    public function test_a_drive_cancelled_before_its_announcement_runs_tells_nobody(): void
+    {
+        $donor = User::factory()->donor()->create();
+        FacilityDonor::create(['facility_id' => $this->facility->id, 'donor_id' => $donor->id, 'registered_here' => true]);
+
+        $drive = $this->drive(['cancelled_at' => now(), 'cancellation_reason' => 'Venue closed']);
+
+        AnnounceBloodDrive::dispatchSync($drive->id);
+
+        Notification::assertNothingSent();
     }
 
     // --- Registration open and closed -----------------------------------------
@@ -321,6 +367,42 @@ class DriveLifecycleTest extends TestCase
             );
 
         $this->assertSame(1, MobileEvent::query()->count());
+    }
+
+    /**
+     * Reported 2026-12-08: a drive was saved, a second try was refused as a
+     * duplicate, and the Drives page still read "All 2, Upcoming 0". The list
+     * is the same table the duplicate check reads, sent `no-store`, so the
+     * next GET always carries the new drive; the page has to ask for it.
+     */
+    public function test_a_saved_drive_is_in_the_very_next_list_and_stays_after_a_refused_retry(): void
+    {
+        $this->travelTo(now()->setDate(2026, 12, 8)->setTime(10, 0));
+        $this->drive(['event_date' => '2026-10-18']);
+        $this->drive(['event_date' => '2026-11-22']);
+
+        $list = fn () => $this->actingAs($this->staff)->getJson('/api/blood-center/drives')->assertOk();
+
+        $before = $list();
+        $this->assertCount(2, $before->json('drives'));
+        $this->assertSame(0, $before->json('upcoming_drives_count'));
+
+        $payload = $this->payload(['event_date' => '2026-12-20']);
+        $id = $this->actingAs($this->staff)->postJson('/api/blood-center/drives', $payload)->assertCreated()->json('id');
+
+        $after = $list();
+        $this->assertStringContainsString('no-store', (string) $after->headers->get('Cache-Control'));
+        $this->assertCount(3, $after->json('drives'));
+        $this->assertSame(1, $after->json('upcoming_drives_count'));
+        $created = collect($after->json('drives'))->firstWhere('id', $id);
+        $this->assertSame('2026-12-20', $created['event_date']);
+        $this->assertSame('Upcoming', $created['status']);
+
+        $this->actingAs($this->staff)->postJson('/api/blood-center/drives', $payload)
+            ->assertUnprocessable()
+            ->assertJsonPath('code', 'drive_duplicate');
+
+        $this->assertSame([$id], collect($list()->json('drives'))->where('event_date', '2026-12-20')->pluck('id')->all());
     }
 
     public function test_a_draft_counts_as_a_duplicate_but_a_cancelled_drive_does_not(): void
